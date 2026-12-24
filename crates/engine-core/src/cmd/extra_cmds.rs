@@ -4,6 +4,8 @@
 //! Delete Hidden / Empty Layers, Ungroup, Hide/Show Layers, Show Only This Layer (⌥-click an eye),
 //! Average and Clouds.
 
+use std::collections::HashSet;
+
 use photocraft_algo::selection as sel;
 use photocraft_doc::{Document, Layer, LayerContent, LayerId, LayerMask};
 use photocraft_geom::Rect;
@@ -467,6 +469,9 @@ fn paste_into(s: &mut Session, p: &Value, outside: bool) -> Result<Value> {
     if let Some(g) = group {
         crate::commands::check_all_unlocked(&d.doc, g)?;
     }
+    // Whole copied layers (#29650) are pasted by `paste_layers`, which names its step "Paste"; that name stays.
+    let whole_layers =
+        s.clipboard.as_ref().is_some_and(|clip| clip.layers.is_some()) && s.active().is_some_and(|d| crate::layer_copy_cmds::layered(d.doc.mode));
     let key = step_key(s, "pasteInto");
     params["coalesce"] = json!(key);
     params["target"] = json!("pixels");
@@ -483,6 +488,11 @@ fn paste_into(s: &mut Session, p: &Value, outside: bool) -> Result<Value> {
     // Three revisions: `Session::dispatch` reports what the whole command changed, so only where
     // the masked paste draws is recomposited (#2901).
     r2?;
+    // The one step keeps the name of its first edit, the paste's: name it after the command (#29685),
+    // unless whole layers were pasted.
+    if !whole_layers && let Some(st) = s.active_mut() {
+        st.history.set_current_label(label);
+    }
     Ok(r)
 }
 
@@ -860,16 +870,16 @@ fn set_all_effects(s: &mut Session, enabled: bool) -> Result<Value> {
     Ok(Value::Null)
 }
 
-/// Remove every layer matching `pred` (whole subtrees), keeping at least one layer.
-fn delete_where(s: &mut Session, label: &str, pred: fn(&Layer) -> bool) -> Result<Value> {
+/// Remove every layer `find` names (whole subtrees), keeping at least one layer.
+fn delete_where(s: &mut Session, label: &str, find: fn(&Document) -> Vec<LayerId>) -> Result<Value> {
     let n = s.edit(label, |doc, active| {
-        fn rec(ls: &mut Vec<Layer>, pred: fn(&Layer) -> bool) -> usize {
+        fn rec(ls: &mut Vec<Layer>, doomed: &HashSet<LayerId>) -> usize {
             let before = ls.len();
-            ls.retain(|l| !pred(l));
+            ls.retain(|l| !doomed.contains(&l.id));
             let mut n = before - ls.len();
             for l in ls.iter_mut() {
                 if let Some(ch) = l.children_mut() {
-                    n += rec(ch, pred);
+                    n += rec(ch, doomed);
                 }
             }
             n
@@ -877,10 +887,10 @@ fn delete_where(s: &mut Session, label: &str, pred: fn(&Layer) -> bool) -> Resul
         let backup = doc.layers.clone();
         // The clip groups of the doomed layers, read before they go (clip_group rule 3: layers
         // clipped to a deleted base are released).
-        let doomed: Vec<LayerId> = doc.walk().into_iter().filter(|(_, _, l)| pred(l)).map(|(_, _, l)| l.id).collect();
+        let doomed = find(doc);
         let before = crate::clip_group::Before::read(doc, &doomed);
         let bound = crate::variables_cmds::bound_layers(doc);
-        let n = rec(&mut doc.layers, pred);
+        let n = rec(&mut doc.layers, &doomed.into_iter().collect());
         if doc.layers.is_empty() {
             doc.layers = backup;
             return Err(EngineError::Other("a document must keep at least one layer".into()));
@@ -895,10 +905,34 @@ fn delete_where(s: &mut Session, label: &str, pred: fn(&Layer) -> bool) -> Resul
     Ok(json!({"deleted": n}))
 }
 
+fn hidden_layers(doc: &Document) -> Vec<LayerId> {
+    doc.walk().into_iter().filter(|(_, _, l)| !l.visible).map(|(_, _, l)| l.id).collect()
+}
+
+/// The layers Delete All Empty Layers removes. Lock All on a group protects everything in it (#30018).
+fn empty_layers(doc: &Document) -> Vec<LayerId> {
+    fn rec(ls: &[Layer], out: &mut Vec<LayerId>) {
+        for l in ls {
+            if is_empty_layer(l) {
+                out.push(l.id);
+            }
+            if let LayerContent::Group(g) = &l.content
+                && !l.locks.all
+            {
+                rec(&g.children, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    rec(&doc.layers, &mut out);
+    out
+}
+
+/// Nothing in the layer, and no Lock All that keeps it (#30018). A group without any layer goes even when locked.
 fn is_empty_layer(l: &Layer) -> bool {
     match &l.content {
-        LayerContent::Raster(s) => s.content_bounds().is_empty() && l.mask.is_none() && l.effects.items.is_empty(),
-        LayerContent::Group(g) => g.children.iter().all(is_empty_layer),
+        LayerContent::Raster(s) => !l.locks.all && s.content_bounds().is_empty() && l.mask.is_none() && l.effects.items.is_empty(),
+        LayerContent::Group(g) => g.children.is_empty() || (!l.locks.all && g.children.iter().all(is_empty_layer)),
         _ => false,
     }
 }
@@ -1525,12 +1559,15 @@ pub fn specs() -> Vec<CommandSpec> {
             has_layer,
             |s, p| rasterize(s, p, Some("smart"))
         ),
-        spec!("layer.delete.hiddenLayers", "Hidden Layers", &["Layer", "Delete"], None, "{}", has_doc, |s, _| delete_where(s, "Delete Hidden Layers", |l| !l
-            .visible)),
+        spec!("layer.delete.hiddenLayers", "Hidden Layers", &["Layer", "Delete"], None, "{}", has_doc, |s, _| delete_where(
+            s,
+            "Delete Hidden Layers",
+            hidden_layers
+        )),
         spec!("file.scripts.deleteAllEmptyLayers", "Delete All Empty Layers", &["File", "Scripts"], None, "{}", has_doc, |s, _| delete_where(
             s,
             "Delete All Empty Layers",
-            is_empty_layer
+            empty_layers
         )),
         spec!(
             "layer.ungroupLayers",
@@ -1575,6 +1612,8 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
+#[cfg(test)]
+mod delete_empty_locked_tests;
 #[cfg(test)]
 #[path = "layer_from_background_modes_tests.rs"]
 mod layer_from_background_modes_tests;
